@@ -1053,13 +1053,14 @@ class TangibleLandscapePlugin(wx.Dialog):
         zrange = ",".join(self.scan["trim_nsewtb"].split(",")[4:])
         params["zrange"] = zrange
         res = self.tools.r_in_kinect(flags="m", overwrite=True, **params)
-        # Check if res is empty OR if 'bbox' is missing BEFORE trying to access it
-        if not res or "bbox" not in res.keyval:
+        # keyval is an empty dict when the scanner returned no data
+        keyval = res.keyval
+        if "bbox" not in keyval:
             gscript.warning(_("Failed to find model extent. Scanner returned no data."))
             return
 
         offsetcm = 2
-        n, s, e, w = [int(round(float(each))) for each in res.keyval["bbox"].split(",")]
+        n, s, e, w = [int(round(float(each))) for each in keyval["bbox"].split(",")]
         self.scanning_panel.trim["n"].SetValue(str(n + offsetcm))
         self.scanning_panel.trim["s"].SetValue(str(abs(s) + offsetcm))
         self.scanning_panel.trim["e"].SetValue(str(e + offsetcm))
