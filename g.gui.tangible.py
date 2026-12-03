@@ -1242,20 +1242,39 @@ class TangibleLandscapePlugin(wx.Dialog):
         return params
 
     def EnableDataCatalogWatchdog(self, enable=True):
-        """Disable/enable watchdog monitoring current mapset"""
+        """Disable/enable watchdog monitoring current mapset.
+
+        During scanning, GRASS GUI would otherwise react to each written
+        raster (reloading data catalog, checking mask), which blocks the GUI.
+        """
         # TODO: improve when better API is available in GRASS
         try:
-            tree = self.giface.lmgr.datacatalog.tree
-            if enable:
-                tree.ScheduleWatchCurrentMapset()
-            else:
-                observer = tree.observer
-                if observer and observer.is_alive():
+            lmgr = self.giface.lmgr
+            # data catalog and main window each have their own watchdog
+            watchdogs = [
+                lmgr.datacatalog.tree._mapset_watchdog,
+                lmgr._mapset_watchdog,
+            ]
+        except AttributeError:
+            return
+        for watchdog in watchdogs:
+            # observer is shared by all watchdogs since GRASS 8.6,
+            # in GRASS 8.5 each watchdog has its own
+            observer = getattr(type(watchdog), "_shared_observer", None)
+            if observer is None:
+                observer = getattr(watchdog, "_observer", None)
+            running = observer is not None and observer.is_alive()
+            try:
+                if enable and not running:
+                    watchdog.ScheduleWatchCurrentMapset()
+                elif not enable and running:
                     observer.stop()
                     observer.join()
                     observer.unschedule_all()
-        except AttributeError:
-            pass
+            except (RuntimeError, OSError) as e:
+                gscript.warning(
+                    _("Failed to switch watching of current mapset: {}").format(e)
+                )
 
     def IsScanning(self):
         if self.process and self.process.poll() is None:
