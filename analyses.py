@@ -1168,3 +1168,132 @@ def locate_pins(depth_scan: str, output: str, filter_file: str, env=None):
     clumped = "tmp_clumped"
     gcore.run_command("r.clump", flags="d", input=classification, output=clumped, overwrite=True, env=env)
     gcore.run_command("r.volume", input=classification, clump=clumped, centroids=output, overwrite=True, env=env)
+
+
+def locate_pins_multichannel(
+    depth_scan: str, output: str, filter_file: str, color_scan: str, env=None
+):
+    """
+    Locates pins in a new scan using trained depth and RGB kernels. A cell is
+    a pin candidate only if all four channels (depth, red, green, blue) agree,
+    i.e. each channel's convolution response is above that channel's percentile
+    cutoff.
+
+    :param depth_scan is the new depth DEM to classify
+    :param output the result of the classification, vector map with poi centers
+    :param filter_file base path of the trained kernels; the files
+        {filter_file}_d, {filter_file}_r, {filter_file}_g, {filter_file}_b
+        are used (falling back to the {base}_[drgb].txt names written by
+        the calibration script)
+    :param color_scan base name of the color rasters {color_scan}_[rgb]
+    :param env the GRASS environment to use for running commands
+    """
+    # Percentile cutoff per channel, cells must exceed all of them
+    cutoffs = {"d": 99.5, "r": 99.5, "g": 99.5, "b": 99.5}
+    inputs = {
+        "d": depth_scan,
+        "r": f"{color_scan}_r",
+        "g": f"{color_scan}_g",
+        "b": f"{color_scan}_b",
+    }
+
+    def find_filter(channel):
+        candidates = [
+            f"{filter_file}_{channel}",
+            f"{os.path.splitext(filter_file)[0]}_{channel}.txt",
+        ]
+        for candidate in candidates:
+            if os.path.isfile(candidate):
+                return candidate
+        raise FileNotFoundError(
+            f"Filter file for channel '{channel}' not found, tried: {candidates}"
+        )
+
+    def matrix_size(path):
+        with open(path) as f:
+            for line in f:
+                fields = line.split()
+                if fields and fields[0].upper() == "MATRIX":
+                    return int(fields[1])
+        raise ValueError(f"No MATRIX line in filter file {path}")
+
+    filters = {channel: find_filter(channel) for channel in inputs}
+    # Width of the border r.mfilter cannot filter (largest kernel wins)
+    border = max(matrix_size(path) for path in filters.values()) // 2
+
+    trimmed_maps = {}
+    thresholds = {}
+    temporary = []
+    for channel, raster in inputs.items():
+        # Applying the convolution
+        accept = f"tmp_pins_conv_{channel}"
+        gcore.run_command(
+            "r.mfilter",
+            input=raster,
+            output=accept,
+            filter=filters[channel],
+            overwrite=True,
+            env=env,
+        )
+
+        # Removing the borders which are unaffected by the convolution
+        trimmed = f"tmp_pins_trimmed_{channel}"
+        grast.mapcalc(
+            "{new} = if(row() <= {k} || row() > nrows() - {k} || "
+            "col() <= {k} || col() > ncols() - {k}, null(), {accept})".format(
+                new=trimmed,
+                k=border,
+                accept=accept,
+            ),
+            overwrite=True,
+            env=env,
+        )
+        temporary.extend([accept, trimmed])
+        trimmed_maps[channel] = trimmed
+
+        # Percentile cutoff for this channel
+        univar = gcore.parse_command(
+            "r.univar",
+            flags="ge",
+            percentile=cutoffs[channel],
+            map=trimmed,
+            env=env,
+        )
+        percentile_key = next(key for key in univar if key.startswith("percentile_"))
+        thresholds[channel] = float(univar[percentile_key])
+
+    # Putting it into a binary raster, all channels have to agree
+    classification = "tmp_pins_classification"
+    condition = " && ".join(
+        f"{trimmed_maps[channel]} > {thresholds[channel]}" for channel in inputs
+    )
+    grast.mapcalc(
+        f"{classification} = if({condition}, 1, null())",
+        overwrite=True,
+        env=env,
+    )
+
+    # Generating vector locations for each pin center
+    clumped = "tmp_pins_clumped"
+    gcore.run_command(
+        "r.clump",
+        flags="d",
+        input=classification,
+        output=clumped,
+        overwrite=True,
+        env=env,
+    )
+    gcore.run_command(
+        "r.volume",
+        input=classification,
+        clump=clumped,
+        centroids=output,
+        overwrite=True,
+        env=env,
+    )
+    temporary.extend([classification, clumped])
+
+    # Removing temporary maps
+    # gcore.run_command(
+    #     "g.remove", flags="f", type="raster", name=temporary, env=env
+    # )
