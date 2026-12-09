@@ -14,6 +14,8 @@ from math import sqrt
 
 import grass.script as gs
 from grass.tools import Tools, ToolError
+from grass.script import core as gcore
+from grass.script import raster as grast
 
 from tangible_utils import remove_vector
 
@@ -962,4 +964,336 @@ def classify_colors(
         ),
     )
     segments = segment if useSuperPixels else segment_clump
-    tools.r_mode(base=segments, cover=filtered_classification, output=new)
+    gcore.run_command(
+        "r.mode", base=segments, cover=filtered_classification, output=new, env=env
+    )
+
+
+def classify_colors_his(
+    new, group, compactness=2, threshold=0.3, minsize=10, env=None
+):
+    hue = "tmp_hue"
+    intensity = "tmp_intensity"
+    saturation = "tmp_saturation"
+    hs_group = "hs_group"
+
+    segment = "tmp_segment"
+
+    # we expect this name of signature
+    signature = "signature_his"
+    classification = "tmp_classification"
+    filtered_classification = "tmp_filtered_classification"
+    reject = "tmp_reject"
+
+    # Converting to HIS colorspace
+    gcore.run_command(
+        "i.rgb.his",
+        red=f'{group}_r',
+        green=f'{group}_g',
+        blue=f'{group}_b',
+        hue=hue,
+        intensity=intensity,
+        saturation=saturation,
+        env=env,
+    )
+
+    # Creating HS group without intensity
+    gcore.run_command(
+        "i.group",
+        group=hs_group,
+        subgroup=hs_group,
+        input=[hue, saturation],
+        env=env,
+    )
+
+    # Running the segmentation using superpixels
+    gcore.run_command(
+        "i.superpixels.slic",
+        input=group,
+        output=segment,
+        compactness=compactness,
+        minsize=minsize,
+        env=env,
+    )
+
+    gcore.run_command(
+        "i.smap",
+        group=hs_group,
+        subgroup=hs_group,
+        signaturefile=signature,
+        output=classification,
+        goodness=reject,
+        env=env,
+    )
+    cutoff = 99
+    percentile = float(
+        gcore.parse_command("r.univar", flags="ge", percentile=cutoff, map=reject, env=env)[f"percentile_{cutoff}"]
+    )
+    grast.mapcalc(
+        "{new} = if({reject} < {thres}, {classif}, null())".format(
+            new=filtered_classification,
+            reject=reject,
+            classif=classification,
+            thres=percentile,
+        ),
+        env=env,
+    )
+    gcore.run_command(
+        "r.mode", base=segment, cover=filtered_classification, output=new, env=env
+    )
+    # gcore.run_command("g.remove", type="raster", name=[hue, intensity, saturation], flags="f", env=env)
+
+
+def classify_colors_svm(new: str, group: str, compactness: int = 2, minsize: int = 10, 
+                        hs_colorspace: bool = False, env=None):
+    """
+    Classifies colors using i.superpixels.slic and i.svm.predict
+    :param new the name of the prediction raster to output
+    :param group the input RGB imagery group to classify, should have an identically named subgroup
+    :param compactness relative convexity of the superpixels segmentation
+    :param minsize minimum pixels in a superpixel
+    :param hs_colorspace whether to use a hue/saturation colorspace instead of RGB, slightly worse but more lighting-invariant
+    :param env GRASS environment with the input and output maps
+    """
+
+    segment = "tmp_segment"
+    rgb_sig = "svm_rgb_sig"
+    hs_sig = "svm_hs_sig"
+    classification = "tmp_classification"
+
+    if hs_colorspace:
+        # Converting to HIS colorspace
+        gcore.run_command(
+            "i.rgb.his",
+            red=f'{group}_r',
+            green=f'{group}_g',
+            blue=f'{group}_b',
+            hue=f"{group}_h",
+            intensity=f"{group}_i",
+            saturation=f"{group}_s",
+            env=env,
+        )
+
+        # Creating HS group without intensity
+        hs_group = group + "_hs"
+        gcore.run_command(
+            "i.group",
+            group=hs_group,
+            subgroup=hs_group,
+            input=[f"{group}_h", f"{group}_s"],
+            env=env,
+        )
+        group = hs_group
+
+    # Segmentation
+    gcore.run_command(
+        "i.superpixels.slic",
+        input=group,
+        output=segment,
+        compactness=compactness,
+        minsize=minsize,
+        env=env,
+    )
+
+    # SVM Classification with the correct sig file
+    gcore.run_command(
+        "i.svm.predict",
+        group=group,
+        subgroup=group,
+        signaturefile=(hs_sig if hs_colorspace else rgb_sig),
+        output=classification,
+        env=env,
+    )
+
+    # Assigning each superpixel to its most represented value
+    gcore.run_command(
+        "r.mode", base=segment, cover=classification, output=new, env=env
+    )
+
+
+def locate_pins(depth_scan: str, output: str, filter_file: str, env=None):
+    """
+    Locates pins in a new depth scan based on the filter file
+
+    :param depth_scan is the new depth DEM to classify
+    :param output the result of the classification, vector map with poi centers
+    :param filter_file the file with the trained kernel
+    :param env the GRASS environment to use for running commands
+    """
+
+    # Applying the convolution
+    accept = "tmp_conv_accept"
+    gcore.run_command("r.mfilter",
+                        input=depth_scan,
+                        output=accept,
+                        filter=filter_file,
+                        overwrite=True,
+                        env=env)
+    
+    # Removing the borders which are unaffected by the convolution
+    trimmed = "tmp_accept_trimmed"
+    grast.mapcalc(
+        "{new} = if({scan} == {accept}, null(), {accept})".format(
+            new=trimmed,
+            scan=depth_scan,
+            accept=accept,
+        ),
+        overwrite=True,
+        env=env,
+    )
+
+    # Filter by percentile
+    cutoff = 99.5
+    percentile = float(
+        gcore.parse_command("r.univar", 
+                            flags="ge", 
+                            percentile=cutoff, 
+                            map=trimmed, env=env
+                            )[f"percentile_{str(cutoff).replace('.', '_')}"]
+    )
+
+    # Putting it into a binary raster
+    classification = "tmp_classification"
+    grast.mapcalc(
+        "{new} = if({accept} > {thres}, 1, null())".format(
+            new=classification,
+            accept=trimmed,
+            thres=percentile,
+        ),
+        overwrite=True,
+        env=env,
+    )
+
+    # Generating vector locations for each pin center
+    clumped = "tmp_clumped"
+    gcore.run_command("r.clump", flags="d", input=classification, output=clumped, overwrite=True, env=env)
+    gcore.run_command("r.volume", input=classification, clump=clumped, centroids=output, overwrite=True, env=env)
+
+
+def locate_pins_multichannel(
+    depth_scan: str, output: str, filter_file: str, color_scan: str, env=None
+):
+    """
+    Locates pins in a new scan using trained depth and RGB kernels. A cell is
+    a pin candidate only if all four channels (depth, red, green, blue) agree,
+    i.e. each channel's convolution response is above that channel's percentile
+    cutoff.
+
+    :param depth_scan is the new depth DEM to classify
+    :param output the result of the classification, vector map with poi centers
+    :param filter_file base path of the trained kernels; the files
+        {filter_file}_d, {filter_file}_r, {filter_file}_g, {filter_file}_b
+        are used (falling back to the {base}_[drgb].txt names written by
+        the calibration script)
+    :param color_scan base name of the color rasters {color_scan}_[rgb]
+    :param env the GRASS environment to use for running commands
+    """
+    # Percentile cutoff per channel, cells must exceed all of them
+    cutoffs = {"d": 99.5, "r": 99.5, "g": 99.5, "b": 99.5}
+    inputs = {
+        "d": depth_scan,
+        "r": f"{color_scan}_r",
+        "g": f"{color_scan}_g",
+        "b": f"{color_scan}_b",
+    }
+
+    def find_filter(channel):
+        candidates = [
+            f"{filter_file}_{channel}",
+            f"{os.path.splitext(filter_file)[0]}_{channel}.txt",
+        ]
+        for candidate in candidates:
+            if os.path.isfile(candidate):
+                return candidate
+        raise FileNotFoundError(
+            f"Filter file for channel '{channel}' not found, tried: {candidates}"
+        )
+
+    def matrix_size(path):
+        with open(path) as f:
+            for line in f:
+                fields = line.split()
+                if fields and fields[0].upper() == "MATRIX":
+                    return int(fields[1])
+        raise ValueError(f"No MATRIX line in filter file {path}")
+
+    filters = {channel: find_filter(channel) for channel in inputs}
+    # Width of the border r.mfilter cannot filter (largest kernel wins)
+    border = max(matrix_size(path) for path in filters.values()) // 2
+
+    trimmed_maps = {}
+    thresholds = {}
+    temporary = []
+    for channel, raster in inputs.items():
+        # Applying the convolution
+        accept = f"tmp_pins_conv_{channel}"
+        gcore.run_command(
+            "r.mfilter",
+            input=raster,
+            output=accept,
+            filter=filters[channel],
+            overwrite=True,
+            env=env,
+        )
+
+        # Removing the borders which are unaffected by the convolution
+        trimmed = f"tmp_pins_trimmed_{channel}"
+        grast.mapcalc(
+            "{new} = if(row() <= {k} || row() > nrows() - {k} || "
+            "col() <= {k} || col() > ncols() - {k}, null(), {accept})".format(
+                new=trimmed,
+                k=border,
+                accept=accept,
+            ),
+            overwrite=True,
+            env=env,
+        )
+        temporary.extend([accept, trimmed])
+        trimmed_maps[channel] = trimmed
+
+        # Percentile cutoff for this channel
+        univar = gcore.parse_command(
+            "r.univar",
+            flags="ge",
+            percentile=cutoffs[channel],
+            map=trimmed,
+            env=env,
+        )
+        percentile_key = next(key for key in univar if key.startswith("percentile_"))
+        thresholds[channel] = float(univar[percentile_key])
+
+    # Putting it into a binary raster, all channels have to agree
+    classification = "tmp_pins_classification"
+    condition = " && ".join(
+        f"{trimmed_maps[channel]} > {thresholds[channel]}" for channel in inputs
+    )
+    grast.mapcalc(
+        f"{classification} = if({condition}, 1, null())",
+        overwrite=True,
+        env=env,
+    )
+
+    # Generating vector locations for each pin center
+    clumped = "tmp_pins_clumped"
+    gcore.run_command(
+        "r.clump",
+        flags="d",
+        input=classification,
+        output=clumped,
+        overwrite=True,
+        env=env,
+    )
+    gcore.run_command(
+        "r.volume",
+        input=classification,
+        clump=clumped,
+        centroids=output,
+        overwrite=True,
+        env=env,
+    )
+    temporary.extend([classification, clumped])
+
+    # Removing temporary maps
+    # gcore.run_command(
+    #     "g.remove", flags="f", type="raster", name=temporary, env=env
+    # )

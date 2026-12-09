@@ -59,6 +59,7 @@ def blender_export_DEM(
         out = os.path.join(path, fullname)
     else:
         out = os.path.join(tmp_path, fullname)
+
     tools = tools or Tools(env=env)
     tools.r_out_gdal(
         flags="cf",
@@ -66,6 +67,9 @@ def blender_export_DEM(
         type="Float32",
         create="TFW=YES",
         out=out,
+        overwrite=True,
+        quiet=True,
+        env=env,
     )
 
     if not local:
