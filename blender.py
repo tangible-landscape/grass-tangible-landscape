@@ -62,7 +62,7 @@ def blender_export_DEM(
 
     tools = tools or Tools(env=env)
     tools.r_out_gdal(
-        flags="c",
+        flags="cf",
         input=raster,
         type="Float32",
         create="TFW=YES",
